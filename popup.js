@@ -1,5 +1,7 @@
-// Substitua pela URL gerada pela Vercel após o deploy
-const API_URL = "http://127.0.0.1:8000/api/dashboard";
+// Troque pela URL do seu deploy na Vercel (sem barra no final)
+const API_BASE = "https://SEU-PROJETO.vercel.app";
+// Mesmo valor configurado em API_TOKEN na Vercel
+const API_TOKEN = "COLE_SEU_TOKEN_AQUI";
 
 async function carregarDashboard() {
   const badge = document.getElementById("status-badge");
@@ -8,7 +10,9 @@ async function carregarDashboard() {
   const countRestante = document.getElementById("count-restante");
 
   try {
-    const response = await fetch(API_URL);
+    const response = await fetch(`${API_BASE}/api/dashboard`, {
+      headers: { "X-API-Token": API_TOKEN }
+    });
 
     if (!response.ok) {
       throw new Error(`Erro HTTP: ${response.status}`);
