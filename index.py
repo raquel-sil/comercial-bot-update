@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from google.cloud import firestore
@@ -156,6 +156,20 @@ def empresa_bloqueada(empresa: str) -> bool:
 app = FastAPI(title="LinkedIn Outreach RH Tracker (GCP)")
 
 API_TOKEN = os.getenv("API_TOKEN", "")
+
+VERSAO = "flat-diagnostico-1"
+
+
+@app.get("/")
+@app.get("/api/ping")
+def diagnostico(request: Request):
+    """Rota pública só para diagnóstico: mostra o caminho que o servidor recebe. Não expõe segredos."""
+    return {
+        "ok": True,
+        "versao": VERSAO,
+        "caminho_recebido": request.url.path,
+        "metodo": request.method,
+    }
 
 
 def exigir_token(x_api_token: Optional[str] = Header(default=None)):
