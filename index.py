@@ -1,231 +1,397 @@
+import hashlib
+import logging
 import os
 import re
-import random
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
+from typing import Optional
+from zoneinfo import ZoneInfo
+
 import requests
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
-from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from google.cloud import firestore
+from pydantic import BaseModel
 
 load_dotenv()
+logger = logging.getLogger("outreach")
 
-app = FastAPI(title="Start RH - Automação Comercial")
+# ---------------------------------------------------------------------------
+# Configuração
+# ---------------------------------------------------------------------------
+PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "startrh-raquel-lab")
+db = firestore.Client(project=PROJECT_ID)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+COLLECTION_CONTATOS = "contatos_outreach"
+COLLECTION_CONTADORES = "contadores_outreach"
+FUSO = ZoneInfo("America/Sao_Paulo")  # o "dia" do limite diário segue o fuso do Brasil
 
-# --- CONFIGURAÇÕES DA UNIPILE ---
-UNIPILE_DSN = os.getenv("UNIPILE_DSN", "https://api45.unipile.com:17580").rstrip("/")
+SIMULAR = os.getenv("SIMULAR_UNIPILE", "true").lower() == "true"
+UNIPILE_DSN = os.getenv("UNIPILE_DSN", "https://api1.unipile.com:13340")
 UNIPILE_API_KEY = os.getenv("UNIPILE_API_KEY", "")
 ACCOUNT_ID = os.getenv("ACCOUNT_ID", "")
 
-# --- REGRAS DE NEGÓCIO ---
 LIMITE_DIARIO = 60
-FUSO_BRASILIA = timezone(timedelta(hours=-3))
+LIMITE_POR_EMPRESA = 3
 
-# Memória temporária de execução (substitui o banco de dados por enquanto)
-historico_contatados = set()
-contadores_dia = {"data": datetime.now(FUSO_BRASILIA).date().isoformat(), "total": 0}
-
-TERMOS_BUSCA = [
-    "Gerente de Recursos Humanos",
-    "Head of People",
-    "Talent Acquisition Manager",
-    "Coordenador de RH",
-    "BP RH",
-    "People Partner"
-]
+# Status de cada contato
+PENDENTE = "pendente"   # reservado, envio em andamento
+ENVIADO = "enviado"     # confirmado pela Unipile
+FALHOU = "falhou"       # recusado pela Unipile (não foi enviado); cota devolvida
+INCERTO = "incerto"     # timeout/5xx: pode ter sido enviado; cota mantida
 
 CARGOS_PERMITIDOS = [
     r"\brh\b", r"recursos humanos", r"recrutamento", r"sele[çc][ãa]o",
     r"talent acquisition", r"business partner", r"talent partner",
     r"headhunter interno", r"people partner", r"people & culture",
-    r"head of people", r"people lead"
 ]
 
 EXCLUSAO_CONSULTORIA = [
     "consultoria", "consulting", "staffing", "outsourcing",
-    "recruitment agency", "assessoria", "headhunting", "executive search"
+    "recruitment agency", "assessoria", "headhunting", "executive search",
 ]
 
-MENSAGEM_TEMPLATE = (
-    "Olá {primeiro_nome}, vi que você atua na área de pessoas da {empresa}. "
-    "Acompanho o setor e gostaria de me conectar para trocarmos experiências sobre atração e gestão de talentos!"
+
+# Empresas que NÃO devem ser abordadas: homologadas, em homologação e em negociação ativa.
+# Cada entrada: nome oficial -> apelidos (marcas, abreviações) que também devem bloquear.
+# Para empresas de um mesmo grupo, acrescente as marcas do grupo nos apelidos.
+EMPRESAS_BLOQUEADAS = {
+    "Banco Mercantil": ['mercantil'],
+    "L'Oréal": ['loreal', 'l oreal'],
+    "Vero Internet": [],
+    "Braveo": [],
+    "Bridgestone": [],
+    "Estapar": [],
+    "Farmácias Pague Menos": ['pague menos', 'pague menos farmacias'],
+    "Ibacem Agricola Comercio E Exportacao": ['ibacem'],
+    "Italac": [],
+    "Renner": [],
+    "Fluxobras": [],
+    "G2 Tecnologia": [],
+    "Gimba": [],
+    "Grupo Piracanjuba": ['piracanjuba'],
+    "JFL": [],
+    "New dog": [],
+    "River Capital": [],
+    "Rocha e Queiroz Advogados": ['rocha queiroz'],
+    "RTE Rodonaves Transportes e Encomendas": ['rodonaves', 'rte rodonaves'],
+    "Schulz": [],
+    "Skechers": [],
+    "SumUp": [],
+}
+
+# Grupos empresariais: uma empresa "mãe" e suas marcas/empresas do mesmo grupo.
+# Preencha se souber os vínculos. Ex.: {"Grupo X": ["marca A", "marca B"]}
+GRUPOS_EMPRESARIAIS: dict[str, list[str]] = {}
+
+_SUFIXOS_LEGAIS = {"sa", "s a", "ltda", "eireli", "me", "epp", "do brasil", "brasil", "brazil", "group", "holding"}
+_LIMIAR_SIMILARIDADE = 0.9
+
+
+def _normalizar_nome(nome: str) -> str:
+    import unicodedata
+    texto = unicodedata.normalize("NFKD", nome).encode("ascii", "ignore").decode("ascii").lower()
+    texto = texto.replace("'", "").replace("´", "").replace("`", "")  # "L'Oréal" -> "loreal"
+    texto = re.sub(r"[^a-z0-9 ]", " ", texto)
+    texto = re.sub(r"\s+", " ", texto).strip()
+    # Remove sufixos societários no fim do nome ("Renner S.A." -> "renner")
+    trocou = True
+    while trocou:
+        trocou = False
+        for suf in sorted(_SUFIXOS_LEGAIS, key=len, reverse=True):
+            if texto.endswith(" " + suf) and len(texto) > len(suf) + 1:
+                texto = texto[: -len(suf) - 1].strip()
+                trocou = True
+    return texto
+
+
+def _lista_bloqueio() -> set[str]:
+    nomes: set[str] = set()
+    for oficial, apelidos in EMPRESAS_BLOQUEADAS.items():
+        nomes.add(_normalizar_nome(oficial))
+        nomes.update(_normalizar_nome(a) for a in apelidos)
+    for mae, marcas in GRUPOS_EMPRESARIAIS.items():
+        nomes.add(_normalizar_nome(mae))
+        nomes.update(_normalizar_nome(m) for m in marcas)
+    return {n for n in nomes if n}
+
+
+_BLOQUEIO_NORM = _lista_bloqueio()
+
+
+def empresa_bloqueada(empresa: str) -> bool:
+    import difflib
+    alvo = _normalizar_nome(empresa)
+    if not alvo:
+        return False
+    for bloqueada in _BLOQUEIO_NORM:
+        if alvo == bloqueada:
+            return True
+        # Nomes com várias palavras: alvo contém o nome bloqueado inteiro, em palavras inteiras
+        if len(bloqueada) >= 5 and re.search(rf"(^| ){re.escape(bloqueada)}( |$)", alvo):
+            return True
+        # Erros de digitação: só em nomes longos, para não confundir nomes curtos parecidos
+        if len(bloqueada) >= 8 and difflib.SequenceMatcher(None, alvo, bloqueada).ratio() >= _LIMIAR_SIMILARIDADE:
+            return True
+    return False
+
+
+app = FastAPI(title="LinkedIn Outreach RH Tracker (GCP)")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[],
+    allow_origin_regex=r"chrome-extension://.*|http://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
-# --- VALIDAÇÕES ---
 
+# ---------------------------------------------------------------------------
+# Erros de domínio
+# ---------------------------------------------------------------------------
+class ErroNegocio(Exception):
+    """Regra de negócio violada antes de qualquer envio (409/429)."""
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+class EnvioRecusado(Exception):
+    """A Unipile respondeu com erro 4xx: a mensagem NÃO foi enviada."""
+
+
+class EnvioIncerto(Exception):
+    """Timeout, erro de conexão ou 5xx: a mensagem PODE ter sido enviada."""
+
+
+# ---------------------------------------------------------------------------
+# Regras de conteúdo
+# ---------------------------------------------------------------------------
 def cargo_valido(cargo: str) -> bool:
-    return any(re.search(padrao, (cargo or "").lower()) for padrao in CARGOS_PERMITIDOS)
+    texto = cargo.lower()
+    return any(re.search(padrao, texto) for padrao in CARGOS_PERMITIDOS)
 
-def empresa_valida(empresa: str) -> bool:
-    return not any(termo in (empresa or "").lower() for termo in EXCLUSAO_CONSULTORIA)
 
-def total_enviados_hoje() -> int:
-    hoje = datetime.now(FUSO_BRASILIA).date().isoformat()
-    if contadores_dia["data"] != hoje:
-        contadores_dia["data"] = hoje
-        contadores_dia["total"] = 0
-    return contadores_dia["total"]
+def empresa_valida(empresa_nome: str, empresa_setor: Optional[str] = None) -> bool:
+    texto = f"{empresa_nome} {empresa_setor or ''}".lower()
+    return not any(termo in texto for termo in EXCLUSAO_CONSULTORIA)
 
-def executar_um_ciclo():
-    agora = datetime.now(FUSO_BRASILIA)
-    if agora.weekday() > 4 or not (9 <= agora.hour < 18):
-        return {"status": "fora_horario", "msg": f"Fora do horário comercial (09h-18h seg-sex). Horário atual: {agora.strftime('%H:%M')}."}
 
-    if total_enviados_hoje() >= LIMITE_DIARIO:
-        return {"status": "limite_atingido", "msg": f"Cota de {LIMITE_DIARIO} atingida hoje."}
+# ---------------------------------------------------------------------------
+# Helpers de contadores
+# ---------------------------------------------------------------------------
+def _hoje() -> str:
+    return datetime.now(FUSO).date().isoformat()
 
-    termo = random.choice(TERMOS_BUSCA)
 
-    # 1. Busca perfis no LinkedIn
-    url_search = f"{UNIPILE_DSN}/api/v1/linkedin/search"
-    headers = {
-        "X-API-KEY": UNIPILE_API_KEY,
-        "Content-Type": "application/json"
-    }
-    payload_search = {
-        "api": "classic",
-        "category": "people",
-        "keywords": termo
-    }
+def _chave_empresa(empresa: str) -> str:
+    # Hash para o id do documento não quebrar com "/" ou caracteres especiais
+    normalizada = empresa.strip().lower()
+    return hashlib.sha256(normalizada.encode("utf-8")).hexdigest()[:32]
+
+
+def _ref_contador_dia(dia: str):
+    return db.collection(COLLECTION_CONTADORES).document(f"dia_{dia}")
+
+
+def _ref_contador_empresa(empresa: str):
+    return db.collection(COLLECTION_CONTADORES).document(f"empresa_{_chave_empresa(empresa)}")
+
+
+def _valor_contador(snap) -> int:
+    if not snap.exists:
+        return 0
+    return (snap.to_dict() or {}).get("total", 0)
+
+
+# ---------------------------------------------------------------------------
+# 1) RESERVA: transação atômica que checa duplicidade e limites e já grava
+#    o contato como "pendente". Ou tudo acontece, ou nada.
+# ---------------------------------------------------------------------------
+@firestore.transactional
+def _reservar_envio(transaction, dados: "OutreachPayload", dia: str, empresa_key: str):
+    contato_ref = db.collection(COLLECTION_CONTATOS).document(dados.profile_id)
+    diario_ref = _ref_contador_dia(dia)
+    empresa_ref = _ref_contador_empresa(dados.empresa)
+
+    # Todas as leituras antes de qualquer escrita (exigência das transações)
+    contato_snap = contato_ref.get(transaction=transaction)
+    diario_snap = diario_ref.get(transaction=transaction)
+    empresa_snap = empresa_ref.get(transaction=transaction)
+
+    # Quem teve envio recusado (falhou) não recebeu nada: pode ser contatada de novo
+    if contato_snap.exists and (contato_snap.to_dict() or {}).get("status") != FALHOU:
+        raise ErroNegocio(409, "Esta pessoa já foi contatada anteriormente.")
+
+    if _valor_contador(diario_snap) >= LIMITE_DIARIO:
+        raise ErroNegocio(429, f"Limite diário geral ({LIMITE_DIARIO}) atingido.")
+
+    if _valor_contador(empresa_snap) >= LIMITE_POR_EMPRESA:
+        raise ErroNegocio(429, f"Limite por empresa ({LIMITE_POR_EMPRESA}) atingido.")
+
+    agora = datetime.now(timezone.utc)
+    transaction.set(contato_ref, {
+        "profile_id": dados.profile_id,
+        "nome": dados.nome,
+        "cargo": dados.cargo,
+        "empresa": dados.empresa,
+        "empresa_lower": empresa_key,
+        "mensagem": dados.mensagem,
+        "status": PENDENTE,
+        "data_envio": agora.isoformat(),
+        "data_envio_dia": dia,
+    })
+    transaction.set(diario_ref, {"total": firestore.Increment(1), "dia": dia}, merge=True)
+    transaction.set(empresa_ref, {"total": firestore.Increment(1), "empresa": empresa_key}, merge=True)
+
+
+def reservar_envio(dados: "OutreachPayload", dia: str):
+    empresa_key = dados.empresa.strip().lower()
+    _reservar_envio(db.transaction(), dados, dia, empresa_key)
+
+
+# ---------------------------------------------------------------------------
+# 2) Envio pela Unipile
+# ---------------------------------------------------------------------------
+def disparar_mensagem_unipile(recipient_id: str, texto: str):
+    if SIMULAR:
+        logger.info("[SIMULAÇÃO] Mensagem para %s: '%s...'", recipient_id, texto[:40])
+        return {"status": "simulado"}
+
+    headers = {"X-API-KEY": UNIPILE_API_KEY, "Content-Type": "application/json"}
+    url = f"{UNIPILE_DSN}/api/v1/chats"
+    payload = {"account_id": ACCOUNT_ID, "attendees_ids": [recipient_id], "text": texto}
 
     try:
-        res = requests.post(
-            url_search,
-            params={"account_id": ACCOUNT_ID, "limit": 10},
-            json=payload_search,
-            headers=headers,
-            timeout=15
+        res = requests.post(url, json=payload, headers=headers, timeout=15)
+    except requests.RequestException as e:
+        # Não sabemos se chegou: timeout ou queda de conexão
+        raise EnvioIncerto(str(e))
+
+    if res.status_code in (200, 201):
+        return res.json()
+    if 400 <= res.status_code < 500:
+        # Erro do cliente: a Unipile rejeitou, então não foi enviada
+        raise EnvioRecusado(f"Erro Unipile ({res.status_code}): {res.text}")
+    # 5xx: o servidor pode ter processado antes de falhar
+    raise EnvioIncerto(f"Erro Unipile ({res.status_code}): {res.text}")
+
+
+# ---------------------------------------------------------------------------
+# 3) CONFIRMAÇÃO / LIBERAÇÃO: batch atômico (ou tudo, ou nada)
+# ---------------------------------------------------------------------------
+def _atualizar_status(profile_id: str, status: str, detalhe: Optional[str] = None):
+    dados = {"status": status, "data_status": datetime.now(timezone.utc).isoformat()}
+    if detalhe:
+        dados["detalhe_erro"] = detalhe[:500]
+    db.collection(COLLECTION_CONTATOS).document(profile_id).update(dados)
+
+
+def _liberar_cota(profile_id: str, dia: str, empresa: str, detalhe: str):
+    """Envio recusado: marca como falhou e devolve a cota aos contadores."""
+    batch = db.batch()
+    contato_ref = db.collection(COLLECTION_CONTATOS).document(profile_id)
+    batch.update(contato_ref, {
+        "status": FALHOU,
+        "detalhe_erro": detalhe[:500],
+        "data_status": datetime.now(timezone.utc).isoformat(),
+    })
+    batch.set(_ref_contador_dia(dia), {"total": firestore.Increment(-1)}, merge=True)
+    batch.set(_ref_contador_empresa(empresa), {"total": firestore.Increment(-1)}, merge=True)
+    batch.commit()
+
+
+# ---------------------------------------------------------------------------
+# Modelos e endpoints
+# ---------------------------------------------------------------------------
+class OutreachPayload(BaseModel):
+    profile_id: str
+    nome: str
+    cargo: str
+    empresa: str
+    empresa_setor: Optional[str] = None
+    mensagem: str
+
+
+@app.post("/api/enviar")
+def registrar_e_enviar(dados: OutreachPayload):
+    # Validações de conteúdo: não tocam no banco, então vêm primeiro
+    if not cargo_valido(dados.cargo):
+        raise HTTPException(status_code=400, detail="Cargo fora do perfil de RH/R&S buscado.")
+    if not empresa_valida(dados.empresa, dados.empresa_setor):
+        raise HTTPException(status_code=400, detail="Empresas de consultoria/outsourcing estão bloqueadas.")
+    if empresa_bloqueada(dados.empresa):
+        raise HTTPException(status_code=400, detail="Empresa não pode ser abordada (homologada, em homologação ou em negociação).")
+
+    dia = _hoje()
+
+    # Fase 1: reserva (duplicidade + limites + gravação "pendente", tudo numa transação)
+    try:
+        reservar_envio(dados, dia)
+    except ErroNegocio as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+
+    # Fase 2: envio
+    try:
+        disparar_mensagem_unipile(dados.profile_id, dados.mensagem)
+    except EnvioRecusado as e:
+        _liberar_cota(dados.profile_id, dia, dados.empresa, str(e))
+        raise HTTPException(status_code=502, detail=str(e))
+    except EnvioIncerto as e:
+        # Mantém a cota e o bloqueio de duplicidade: é mais seguro não reenviar
+        _atualizar_status(dados.profile_id, INCERTO, str(e))
+        logger.warning("Envio incerto para %s: %s", dados.profile_id, e)
+        raise HTTPException(
+            status_code=502,
+            detail="Não foi possível confirmar o envio. Verifique no LinkedIn antes de tentar de novo.",
         )
-        candidatos = res.json().get("items", []) if res.status_code == 200 else []
-    except Exception as e:
-        return {"status": "erro_busca", "msg": f"Falha na comunicação com Unipile: {str(e)}"}
 
-    if not candidatos:
-        return {"status": "sem_resultados", "msg": f"Nenhum perfil retornado para '{termo}' nesta rodada."}
+    # Fase 3: confirmação
+    try:
+        _atualizar_status(dados.profile_id, ENVIADO)
+    except Exception:
+        # A mensagem já saiu. O contato continua "pendente" e bloqueado, o que impede reenvio.
+        logger.exception("Mensagem enviada para %s, mas falhou ao marcar como enviado", dados.profile_id)
 
-    # 2. Filtra e dispara o convite
-    for pessoa in candidatos:
-        provider_id = pessoa.get("id")
-        public_id = pessoa.get("public_identifier") or provider_id
-        nome = pessoa.get("name") or "Profissional"
-        cargo = pessoa.get("headline", "")
-        empresa = pessoa.get("company", "sua empresa")
+    return {"status": "sucesso", "modo_simulado": SIMULAR}
 
-        if not provider_id:
-            continue
-        if provider_id in historico_contatados or public_id in historico_contatados:
-            continue
-        if not cargo_valido(cargo) or not empresa_valida(empresa):
-            continue
 
-        primeiro_nome = nome.split()[0].capitalize()
-        mensagem = MENSAGEM_TEMPLATE.format(primeiro_nome=primeiro_nome, empresa=empresa)[:300]
+@app.get("/api/dashboard")
+def obter_dashboard():
+    dia = _hoje()
+    total_hoje = _valor_contador(_ref_contador_dia(dia).get())
 
-        url_invite = f"{UNIPILE_DSN}/api/v1/users/invite"
-        try:
-            res_inv = requests.post(
-                url_invite,
-                json={"account_id": ACCOUNT_ID, "provider_id": provider_id, "message": mensagem},
-                headers=headers,
-                timeout=15
-            )
-            if res_inv.status_code in [200, 201]:
-                historico_contatados.add(provider_id)
-                historico_contatados.add(public_id)
-                contadores_dia["total"] += 1
-                return {"status": "sucesso", "msg": f"Convite enviado: {nome} ({cargo}) na empresa {empresa}."}
-            else:
-                return {"status": "erro_unipile", "msg": f"Código {res_inv.status_code}: {res_inv.text}"}
-        except Exception as e:
-            return {"status": "erro_envio", "msg": str(e)}
+    docs = (
+        db.collection(COLLECTION_CONTATOS)
+        .order_by("data_envio", direction=firestore.Query.DESCENDING)
+        .limit(50)
+        .stream()
+    )
 
-    return {"status": "vazio", "msg": "Perfis encontrados nesta rodada não passaram nos filtros de cargo/empresa."}
+    historico = []
+    for doc in docs:
+        item = doc.to_dict()
+        if item.get("status") != ENVIADO:
+            continue  # só mostra o que foi confirmado
+        historico.append({
+            "nome": item.get("nome"),
+            "cargo": item.get("cargo"),
+            "empresa": item.get("empresa"),
+            "data_envio": item.get("data_envio"),
+        })
 
-# --- ROTAS ---
+    return {
+        "limite_diario": LIMITE_DIARIO,
+        "enviados_hoje": total_hoje,
+        "vagas_restantes_hoje": max(0, LIMITE_DIARIO - total_hoje),
+        "historico": historico,
+    }
 
-@app.get("/")
-def painel_html():
-    html_content = """
-    <!DOCTYPE html>
-    <html lang="pt-BR">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Start RH - Automação LinkedIn</title>
-        <style>
-            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
-            .card { background: #1e293b; border: 1px solid #334155; padding: 36px; border-radius: 16px; max-width: 480px; width: 100%; text-align: center; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.4); }
-            h1 { color: #38bdf8; margin: 0 0 8px 0; font-size: 24px; }
-            p { color: #94a3b8; font-size: 14px; margin-top: 0; margin-bottom: 24px; }
-            .counter-box { background: #0f172a; border: 1px solid #334155; border-radius: 12px; padding: 18px; margin-bottom: 24px; }
-            .metric { font-size: 42px; font-weight: 700; color: #10b981; }
-            .label { font-size: 13px; color: #64748b; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
-            .btn { background: #0284c7; color: white; border: none; padding: 14px 20px; font-size: 15px; border-radius: 10px; cursor: pointer; transition: 0.2s ease; width: 100%; font-weight: 600; }
-            .btn:hover { background: #0369a1; }
-            .btn:disabled { background: #475569; cursor: not-allowed; }
-            #log { margin-top: 20px; padding: 14px; background: #0f172a; border: 1px solid #334155; border-radius: 10px; font-size: 13px; text-align: left; min-height: 48px; color: #cbd5e1; line-height: 1.5; }
-        </style>
-    </head>
-    <body>
-        <div class="card">
-            <h1>Start RH - Bot</h1>
-            <p>Operação Cloud Serverless</p>
-            <div class="counter-box">
-                <div class="label">Envios na Sessão de Hoje</div>
-                <div class="metric" id="contador">--/60</div>
-            </div>
-            <button class="btn" id="btn-rodar" onclick="rodarCiclo()">Disparar 1 Convite Agora</button>
-            <div id="log">Pronto para operar.</div>
-        </div>
 
-        <script>
-            async function carregarMetricas() {
-                try {
-                    const res = await fetch('/api/stats');
-                    const data = await res.json();
-                    document.getElementById('contador').innerText = data.enviados_hoje + '/60';
-                } catch(e) {}
-            }
-
-            async function rodarCiclo() {
-                const btn = document.getElementById('btn-rodar');
-                const log = document.getElementById('log');
-                btn.disabled = true;
-                btn.innerText = "Consultando LinkedIn...";
-                log.innerText = "Buscando decisor de RH compatível e enviando convite...";
-
-                try {
-                    const res = await fetch('/api/run-cycle', { method: 'POST' });
-                    const data = await res.json();
-                    log.innerHTML = `<b>Status:</b> ${data.status}<br>${data.msg}`;
-                    await carregarMetricas();
-                } catch (e) {
-                    log.innerText = "Falha ao se comunicar com a rota da API.";
-                }
-
-                btn.disabled = false;
-                btn.innerText = "Disparar 1 Convite Agora";
-            }
-
-            window.onload = carregarMetricas;
-        </script>
-    </body>
-    </html>
-    """
-    return HTMLResponse(content=html_content)
-
-@app.get("/api/stats")
-def stats():
-    return {"enviados_hoje": total_enviados_hoje()}
-
-@app.post("/api/run-cycle")
-def run_cycle():
-    return executar_um_ciclo()
+if __name__ == "__main__":
+    import uvicorn
+    logging.basicConfig(level=logging.INFO)
+    uvicorn.run(app, host="127.0.0.1", port=8000)
