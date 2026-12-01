@@ -1,7 +1,7 @@
 // URL do deploy na Vercel (sem barra no final)
 const API_BASE = "https://comercial-bot-update1.vercel.app";
 // Cole aqui o mesmo valor de API_TOKEN cadastrado na Vercel
-const API_TOKEN = "COLE_SEU_TOKEN_AQUI";
+const API_TOKEN = "xDNnWmygW6k1oD7kowHMRCpxBtQtrsgDpqdNXx2BXOM";
 
 async function carregarDashboard() {
   const badge = document.getElementById("status-badge");
