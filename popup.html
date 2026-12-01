@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { width: 440px; background: #f4f6f8; color: #1f2937; padding: 14px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .header h2 { font-size: 15px; font-weight: 700; color: #0a66c2; }
+    .status-badge { font-size: 11px; background: #e0f2fe; color: #0369a1; padding: 4px 8px; border-radius: 12px; font-weight: 600; }
+    
+    .stats-card { background: #fff; padding: 10px 14px; border-radius: 8px; border: 1px solid #e5e7eb; display: flex; justify-content: space-between; margin-bottom: 12px; }
+    .stat-item { text-align: center; }
+    .stat-val { font-size: 18px; font-weight: bold; color: #111827; }
+    .stat-label { font-size: 10px; color: #6b7280; text-transform: uppercase; }
+
+    .list-container { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px; font-size: 12px; }
+    .card-top { display: flex; justify-content: space-between; font-weight: 600; margin-bottom: 2px; }
+    .card-empresa { color: #0a66c2; font-weight: 600; }
+    .card-cargo { color: #4b5563; font-size: 11px; margin-bottom: 4px; }
+    .card-data { font-size: 10px; color: #9ca3af; text-align: right; }
+    .empty { text-align: center; color: #9ca3af; font-size: 12px; padding: 20px 0; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h2>Outreach RH Tracker</h2>
+    <span class="status-badge" id="status-badge">A ligar...</span>
+  </div>
+
+  <div class="stats-card">
+    <div class="stat-item">
+      <div class="stat-val" id="count-hoje">0</div>
+      <div class="stat-label">Enviadas Hoje</div>
+    </div>
+    <div class="stat-item">
+      <div class="stat-val" id="count-restante">60</div>
+      <div class="stat-label">Cota Restante</div>
+    </div>
+    <div class="stat-item">
+      <div class="stat-val">3</div>
+      <div class="stat-label">Máx / Empresa</div>
+    </div>
+  </div>
+
+  <div class="list-container" id="cards-list">
+    <div class="empty">A carregar contactos...</div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
